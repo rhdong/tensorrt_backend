@@ -28,6 +28,7 @@
 
 #include "tensorrt_utils.h"
 #include "triton/common/nvtx.h"
+#include <chrono>
 
 namespace triton { namespace backend { namespace tensorrt {
 
@@ -49,6 +50,14 @@ CreateCudaEvent(
             .c_str());
   }
   return nullptr;
+}
+
+inline uint64_t
+NowEpochMicros()
+{
+  using namespace std::chrono;
+  return duration_cast<microseconds>(system_clock::now().time_since_epoch())
+      .count();
 }
 
 }  // namespace
@@ -423,6 +432,17 @@ ModelInstanceState::Run(
   // must be extended until ProcessResponse completes.
   payload_.reset(new Payload(next_set_, requests, request_count));
   SET_TIMESTAMP(payload_->compute_start_ns_);
+
+  // Emit a profiling log at compute start.
+  {
+    const uint64_t start_us = NowEpochMicros();
+    LOG_MESSAGE(
+        TRITONSERVER_LOG_INFO,
+        (std::string("[TRT-PROF] compute_start_us=") +
+         std::to_string(start_us) + ", event_set=" +
+         std::to_string(next_set_))
+            .c_str());
+  }
 
   cudaSetDevice(DeviceId());
 #ifdef TRITON_ENABLE_STATS
@@ -908,6 +928,14 @@ ModelInstanceState::Run(
   }
   // Async execute the inference using a CUDA graph if available for
   // the batch-size, otherwise execution normally.
+  // Emit enqueue begin profiling log before launching work on the stream.
+  const uint64_t enqueue_begin_us = NowEpochMicros();
+  LOG_MESSAGE(
+      TRITONSERVER_LOG_INFO,
+      (std::string("[TRT-PROF] enqueue_begin_us=") +
+       std::to_string(enqueue_begin_us) + ", event_set=" +
+       std::to_string(next_set_))
+          .c_str());
   if (cuda_graph != nullptr) {
     LOG_MESSAGE(
         TRITONSERVER_LOG_VERBOSE,
@@ -965,6 +993,18 @@ ModelInstanceState::Run(
   }
 
   cudaEventRecord(events_[next_set_].ready_for_output_, stream_);
+
+  // Host has issued all kernels/copies for this request; GPU completion will be
+  // observed when synchronizing on 'ready_for_output_' in ProcessResponse.
+  {
+    const uint64_t issued_us = NowEpochMicros();
+    LOG_MESSAGE(
+        TRITONSERVER_LOG_INFO,
+        (std::string("[TRT-PROF] enqueue_issued_us=") +
+         std::to_string(issued_us) + ", event_set=" +
+         std::to_string(next_set_))
+            .c_str());
+  }
 
 #ifdef TRITON_ENABLE_STATS
   cudaStreamWaitEvent(signal_stream_, events_[next_set_].ready_for_output_, 0);
@@ -1250,6 +1290,15 @@ ModelInstanceState::ProcessResponse()
     // slots so that it can begin enqueuing new memcpys into the input
     // buffers
     cudaEventSynchronize(event_set.ready_for_input_);
+    {
+      const uint64_t consumed_us = NowEpochMicros();
+      LOG_MESSAGE(
+          TRITONSERVER_LOG_INFO,
+          (std::string("[TRT-PROF] input_consumed_us=") +
+           std::to_string(consumed_us) + ", event_set=" +
+           std::to_string(payload->event_set_idx_))
+              .c_str());
+    }
 
     // This will be empty unless TRITONSERVER_RESET_BINDING_BUFFERS is set to 1
     for (auto& buffer_binding_pair : payload->buffer_input_binding_pairs_) {
@@ -1266,6 +1315,15 @@ ModelInstanceState::ProcessResponse()
     payload->responder_->Finalize();
     cudaEventSynchronize(event_set.output_ready_);
     NVTX_MARKER("plan_output_ready");
+    {
+      const uint64_t output_ready_us = NowEpochMicros();
+      LOG_MESSAGE(
+          TRITONSERVER_LOG_INFO,
+          (std::string("[TRT-PROF] output_ready_synced_us=") +
+           std::to_string(output_ready_us) + ", event_set=" +
+           std::to_string(payload->event_set_idx_))
+              .c_str());
+    }
 
     // Update the states
     for (auto& state : payload->seq_states_) {
@@ -1301,6 +1359,13 @@ ModelInstanceState::ProcessResponse()
     payload->compute_output_start_ns_ =
         payload->compute_input_end_ns_ + (compute_infer * 1e6);
     SET_TIMESTAMP(compute_end_ns);
+
+    // Detailed GPU timing information.
+    LOG_MESSAGE(
+        TRITONSERVER_LOG_INFO,
+        (std::string("[TRT-PROF] compute_infer_ms=") +
+         std::to_string(compute_infer))
+            .c_str());
 #endif  // TRITON_ENABLE_STATS
 
     // Send all the responses that haven't already been sent because
@@ -1314,6 +1379,16 @@ ModelInstanceState::ProcessResponse()
                 response, TRITONSERVER_RESPONSE_COMPLETE_FINAL, nullptr),
             "failed to send TensorRT backend response");
       }
+    }
+
+    {
+      const uint64_t sent_us = NowEpochMicros();
+      LOG_MESSAGE(
+          TRITONSERVER_LOG_INFO,
+          (std::string("[TRT-PROF] responses_sent_us=") +
+           std::to_string(sent_us) + ", event_set=" +
+           std::to_string(payload->event_set_idx_))
+              .c_str());
     }
 
     // Report statistics for each request.
